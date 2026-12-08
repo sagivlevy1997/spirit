@@ -45,7 +45,9 @@ func (c *tableChange) createNewTable(ctx context.Context) error {
 }
 
 // alterNewTable applies the ALTER to the new table.
-// It has been pre-checked it is not a rename, or modifying the PRIMARY KEY.
+// It has been pre-checked it is not a rename. It may change the PRIMARY KEY:
+// resolveSharedKey then decides, from the table this produces, which key the
+// migration runs on.
 // We first attempt to do this using ALGORITHM=COPY so we don't burn
 // an INSTANT version. But surprisingly this is not supported for all DDLs (issue #277)
 func (c *tableChange) alterNewTable(ctx context.Context) error {
