@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
@@ -14,6 +13,19 @@ func init() {
 	registerCheck("primarykey", primaryKeyCheck, ScopePreflight)
 }
 
+// primaryKeyCheck refuses the primary key changes no migration can run:
+// a key dropped and not added back, and a new key on a prefix or an
+// expression, which cannot identify a row by its columns.
+//
+// Any other change to the key passes here and is decided once the new table
+// exists. A key added back on the same columns (only ASC/DESC changed) runs
+// as it always has, on the primary key. A key on other columns runs on a key
+// the old and new tables share -- the same NOT NULL columns, unique in both
+// -- and a statement that leaves no such key fails at setup, before anything
+// is copied (migration.resolveSharedKey). That decision needs the new
+// table's actual keys, which only the server's ALTER of it can tell: a
+// DROP COLUMN narrows every key it takes a column from, and the statement
+// alone does not say so.
 func primaryKeyCheck(ctx context.Context, r Resources, logger *slog.Logger) error {
 	alterStmt, ok := (*r.Statement.StmtNode).(*ast.AlterTableStmt)
 	if !ok {
@@ -29,31 +41,16 @@ func primaryKeyCheck(ctx context.Context, r Resources, logger *slog.Logger) erro
 			addedPK = spec.Constraint
 		}
 	}
-	if dropsPK && !readdsSamePK(addedPK, r) {
-		return errors.New("dropping primary key is not supported, except to add it back on the same columns in the same order (only ASC/DESC may change)")
+	if !dropsPK {
+		return nil // no problems
 	}
-	return nil // no problems
-}
-
-// readdsSamePK is true when the statement adds the primary key back on
-// exactly the table's current key columns, in the same order, with no prefix
-// lengths or expressions. Such a key holds the same rows unique and is found
-// by the same column list, so the copier (INSERT IGNORE), the applier
-// (REPLACE, DELETE ... WHERE (pk) IN) and the checksum all behave as if the
-// key had not changed. Any other key can make rows collide on it -- and be
-// silently dropped -- or be looked up by columns the new table has no index
-// on.
-func readdsSamePK(added *ast.Constraint, r Resources) bool {
-	if added == nil || r.Table == nil || len(added.Keys) != len(r.Table.KeyColumns) {
-		return false
+	if addedPK == nil {
+		return errors.New("dropping primary key is not supported, except to add one back in the same statement")
 	}
-	for i, part := range added.Keys {
+	for _, part := range addedPK.Keys {
 		if part.Column == nil || part.Expr != nil || part.Length > 0 {
-			return false
-		}
-		if part.Column.Name.L != strings.ToLower(r.Table.KeyColumns[i]) {
-			return false
+			return errors.New("dropping primary key is not supported, except to add one back on whole columns (no prefix length or expression)")
 		}
 	}
-	return true
+	return nil
 }

@@ -53,9 +53,10 @@ var _ Copier = (*buffered)(nil)
 func (c *buffered) readChunkData(ctx context.Context, chunk *table.Chunk) ([][]any, error) {
 	// Build the SELECT query to read full row data
 	columnList, _ := chunk.ColumnMapping.Columns()
-	query := fmt.Sprintf("SELECT %s FROM %s FORCE INDEX (PRIMARY) WHERE %s",
+	query := fmt.Sprintf("SELECT %s FROM %s FORCE INDEX (%s) WHERE %s",
 		columnList,
 		chunk.Table.QuotedTableName,
+		chunk.Table.ForceKeyIndex(),
 		chunk.String(),
 	)
 

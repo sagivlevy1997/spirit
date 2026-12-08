@@ -114,20 +114,5 @@ func testPrimaryKeyDirectionChange(t *testing.T, name string, enableBuffered boo
 		"the checksum had to repair a chunk: the copy or the applier wrote something else under the DESC key")
 }
 
-// TestPrimaryKeyReorderIsRefused: the same columns in another order hold the
-// same rows unique, but the applier and checksum look rows up by the old
-// leading column, which the new key no longer starts with.
-func TestPrimaryKeyReorderIsRefused(t *testing.T) {
-	t.Parallel()
-	testutils.NewTestTable(t, "pkreorder", `CREATE TABLE pkreorder (
-		a int NOT NULL,
-		b int NOT NULL,
-		PRIMARY KEY (a, b)
-	)`)
-	testutils.RunSQL(t, "INSERT INTO pkreorder VALUES (1, 1), (1, 2), (2, 1)")
-
-	m := NewTestRunner(t, "pkreorder", "DROP PRIMARY KEY, ADD PRIMARY KEY (b, a)")
-	err := m.Run(t.Context())
-	require.ErrorContains(t, err, "dropping primary key is not supported")
-	require.NoError(t, m.Close())
-}
+// The reorder this file used to refuse at preflight is now refused at setup,
+// with no new table left behind: TestPrimaryKeyChangeWithoutASharedKey.

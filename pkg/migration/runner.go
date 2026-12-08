@@ -838,6 +838,13 @@ func (r *Runner) newMigration(ctx context.Context) error {
 			return err
 		}
 	}
+	// Decided before the checkpoint table exists, so a statement with no
+	// key the two tables share fails having copied nothing and leaves
+	// nothing behind.
+	if err := r.resolveSharedKeys(ctx); err != nil {
+		r.dropNewTables(ctx)
+		return err
+	}
 	if err := r.checkpointTbl().Create(ctx); err != nil {
 		return err
 	}
@@ -1348,6 +1355,12 @@ func (r *Runner) resumeFromCheckpoint(ctx context.Context) error {
 		if err := change.newTable.SetInfo(ctx); err != nil {
 			return err
 		}
+	}
+	// The same key the fresh start chose: the watermark is a position in
+	// it. A failure here is not definitive (resumeErrorIsDefinitive), so
+	// it stops the run with the checkpoint kept rather than starting over.
+	if err := r.resolveSharedKeys(ctx); err != nil {
+		return err
 	}
 
 	// Initialize the chunker now that we have the new table info

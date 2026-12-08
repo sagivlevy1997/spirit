@@ -422,9 +422,11 @@ func (t *chunkerComposite) open() (err error) {
 		}
 	}
 	if len(t.chunkKeys) == 0 {
-		// No key specified; default to primary key.
+		// No key specified; default to the table's key -- the PRIMARY KEY,
+		// or the key it shares with the new table when the ALTER changes
+		// the primary key (TableInfo.KeyName).
 		t.chunkKeys = t.Ti.KeyColumns
-		t.keyName = "PRIMARY"
+		t.keyName = t.Ti.KeyIndexName()
 	}
 	t.finalChunkSent = false
 	t.chunkSize = t.initialChunkSize()

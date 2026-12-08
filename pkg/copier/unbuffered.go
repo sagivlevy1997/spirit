@@ -58,11 +58,12 @@ func (c *Unbuffered) CopyChunk(ctx context.Context, chunk *table.Chunk) error {
 	// here on the basis of silent-drop concerns — the checksum is the
 	// agreed safety net.
 	sourceColumns, targetColumns := chunk.ColumnMapping.Columns()
-	query := fmt.Sprintf("INSERT IGNORE INTO %s (%s) SELECT %s FROM %s FORCE INDEX (PRIMARY) WHERE %s",
+	query := fmt.Sprintf("INSERT IGNORE INTO %s (%s) SELECT %s FROM %s FORCE INDEX (%s) WHERE %s",
 		chunk.NewTable.QuotedTableName,
 		targetColumns,
 		sourceColumns,
 		chunk.Table.QuotedTableName,
+		chunk.Table.ForceKeyIndex(),
 		chunk.String(),
 	)
 	c.logger.Debug("running chunk", "chunk", chunk.String(), "query", query)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,7 +44,7 @@ type TableInfo struct {
 	columnsMySQLTps             map[string]string // map from column name to MySQL type
 	enumSetElements             map[int][]string  // parsed ENUM/SET element list, keyed by column ordinal; only present for ENUM/SET columns
 	binaryColumnWidths          map[int]int       // declared width of BINARY(N) columns, keyed by column ordinal; only present for fixed-width BINARY columns
-	KeyColumns                  []string          // the column names of the primaryKey
+	KeyColumns                  []string          // the column names of the key the migration runs on (see KeyName)
 	keyColumnsMySQLTp           []string          // the MySQL types of the primaryKey
 	KeyIsAutoInc                bool              // if pk[0] is an auto_increment column
 	keyDatums                   []datumTp         // the datum type of pk
@@ -61,6 +62,20 @@ type TableInfo struct {
 	// replica — so the row estimate comes straight from information_schema,
 	// which only needs SELECT. Set before calling SetInfo.
 	DisableAnalyze bool
+
+	// KeyName names the unique index that KeyColumns are read from. Empty
+	// means the PRIMARY KEY, which is what every migration that keeps its
+	// primary key runs on, and nothing below changes for it.
+	//
+	// A migration that changes the primary key cannot run on it: the old
+	// key's columns may not exist in the new table (the applier's
+	// DELETE ... WHERE (pk) IN and the checksum's range would name a column
+	// that is gone), and the new key's columns are not unique in the old
+	// one (INSERT IGNORE would drop the rows that collide). It runs instead
+	// on a key the two tables share -- the same NOT NULL columns, unique in
+	// both, gh-ost's "shared key" -- and sets KeyName on each table to the
+	// index that holds those columns there. See migration.resolveSharedKey.
+	KeyName string
 
 	// Host is an optional identifier for the MySQL server this table belongs to.
 	// It is used by MultiChunker to disambiguate tables with the same SchemaName
@@ -287,34 +302,29 @@ func (t *TableInfo) DescIndex(keyName string) ([]string, error) {
 	return cols, nil
 }
 
-// setPrimaryKey sets the primary key and also the primary key type.
-// A primary key can contain multiple columns.
+// setPrimaryKey sets the key columns and their types: the PRIMARY KEY's,
+// or KeyName's when it is set. A key can contain multiple columns.
 func (t *TableInfo) setPrimaryKey(ctx context.Context) error {
-	rows, err := t.db.QueryContext(ctx, "SELECT column_name FROM information_schema.key_column_usage WHERE table_schema=DATABASE() and table_name=? and constraint_name='PRIMARY' ORDER BY ORDINAL_POSITION",
-		t.TableName,
-	)
+	var err error
+	if t.usesPrimaryKey() {
+		t.KeyColumns, err = t.primaryKeyColumns(ctx)
+	} else {
+		t.KeyColumns, err = t.uniqueKeyColumns(ctx, t.KeyName)
+	}
 	if err != nil {
 		return err
-	}
-	defer func() {
-		if err := rows.Close(); err != nil {
-			slog.Error("failed to close rows", "error", err)
-		}
-	}()
-	t.KeyColumns = []string{}
-	for rows.Next() {
-		var col string
-		if err := rows.Scan(&col); err != nil {
-			return err
-		}
-		t.KeyColumns = append(t.KeyColumns, col)
-	}
-	if rows.Err() != nil {
-		return rows.Err()
 	}
 	if len(t.KeyColumns) == 0 {
 		return errors.New("no primary key found (not supported)")
 	}
+	// Rebuilt, not appended to: SetInfo runs more than once on the same
+	// table (the new table is read after CREATE ... LIKE and again after
+	// its ALTER), and an appended list kept the FIRST read's types at [0].
+	// While the key never changed that was harmless -- the repeats were
+	// copies -- but a key that changes under the ALTER would have its
+	// min/max parsed as the old first column's type.
+	t.keyColumnsMySQLTp = nil
+	t.keyDatums = nil
 	for i, col := range t.KeyColumns {
 		// Get primary key type and auto_inc info.
 		query := "SELECT column_type, extra FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? and column_name=?"
@@ -331,6 +341,85 @@ func (t *TableInfo) setPrimaryKey(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (t *TableInfo) usesPrimaryKey() bool {
+	return t.KeyName == "" || strings.EqualFold(t.KeyName, "PRIMARY")
+}
+
+// KeyIndexName is the index the key columns come from: PRIMARY, or KeyName.
+func (t *TableInfo) KeyIndexName() string {
+	if t.usesPrimaryKey() {
+		return "PRIMARY"
+	}
+	return t.KeyName
+}
+
+// ForceKeyIndex is the index list for a FORCE INDEX (...) that reads the
+// table in key order. PRIMARY stays the bare keyword, byte-for-byte what the
+// copier has always sent, so a migration that keeps its primary key issues
+// exactly the queries it did before KeyName existed.
+func (t *TableInfo) ForceKeyIndex() string {
+	if t.usesPrimaryKey() {
+		return "PRIMARY"
+	}
+	return sqlescape.EscapeIdentifier(t.KeyName)
+}
+
+// UseKey points the table at another unique index and re-reads the key
+// columns, their types and the min/max of the first. It is how a migration
+// that changes the primary key moves both tables onto the key they share.
+func (t *TableInfo) UseKey(ctx context.Context, keyName string) error {
+	t.statisticsLock.Lock()
+	defer t.statisticsLock.Unlock()
+	t.KeyName = keyName
+	if err := t.setPrimaryKey(ctx); err != nil {
+		return err
+	}
+	return t.setMinMax(ctx)
+}
+
+func (t *TableInfo) primaryKeyColumns(ctx context.Context) ([]string, error) {
+	rows, err := t.db.QueryContext(ctx, "SELECT column_name FROM information_schema.key_column_usage WHERE table_schema=DATABASE() and table_name=? and constraint_name='PRIMARY' ORDER BY ORDINAL_POSITION",
+		t.TableName,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			slog.Error("failed to close rows", "error", err)
+		}
+	}()
+	columns := []string{}
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return nil, err
+		}
+		columns = append(columns, col)
+	}
+	return columns, rows.Err()
+}
+
+// uniqueKeyColumns reads a secondary index that can stand in for the
+// primary key: unique, visible, every part a whole NOT NULL column. Anything
+// less does not identify a row -- a NULL repeats, a prefix collides, an
+// invisible index is not used to find one -- so it is an error, not a key.
+func (t *TableInfo) uniqueKeyColumns(ctx context.Context, keyName string) ([]string, error) {
+	keys, err := UniqueKeys(ctx, t.db, t.TableName)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		if strings.EqualFold(key.Name, keyName) {
+			if !key.Usable() {
+				return nil, fmt.Errorf("index %s on %s cannot identify a row: it must be unique, visible, and made of whole NOT NULL columns", keyName, t.TableName)
+			}
+			return key.Columns, nil
+		}
+	}
+	return nil, fmt.Errorf("index %s is not a unique index on %s", keyName, t.TableName)
 }
 
 // PrimaryKeyIsMemoryComparable checks that the PRIMARY KEY type is compatible.
