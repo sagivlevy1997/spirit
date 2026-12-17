@@ -808,7 +808,16 @@ func (r *Runner) setupCopierCheckerAndReplClient(ctx context.Context) error {
 		}
 	}
 
-	r.checker, err = checksum.NewChecker([]*sql.DB{r.db}, r.checksumChunker, []change.Source{r.replClient}, &checksum.CheckerConfig{
+	r.checker, err = checksum.NewChecker([]*sql.DB{r.db}, r.checksumChunker, []change.Source{r.replClient}, r.initialCheckerConfig())
+
+	return err
+}
+
+// initialCheckerConfig is the initial checksum's configuration, split out so
+// the flags' path into it is pinned without a database: a flag that parses
+// and never reaches the checker ships doing nothing with the suite green.
+func (r *Runner) initialCheckerConfig() *checksum.CheckerConfig {
+	return &checksum.CheckerConfig{
 		Concurrency:     r.migration.Threads,
 		TargetChunkTime: r.migration.TargetChunkTime,
 		DBConfig:        r.dbConfig,
@@ -816,9 +825,10 @@ func (r *Runner) setupCopierCheckerAndReplClient(ctx context.Context) error {
 		FixDifferences:  true,
 		MaxRetries:      3,
 		YieldTimeout:    r.migration.ChecksumYieldTimeout,
-	})
-
-	return err
+		// The initial checksum only. The continuous checker built in
+		// runContinuousChecksum has no recopier and no second pass to skip.
+		MaxConfirmedRepairs: r.migration.ChecksumMaxConfirmedRepairs,
+	}
 }
 
 // newMigration is called when resumeFromCheckpoint has failed.

@@ -72,6 +72,11 @@ type Migration struct {
 
 	CheckpointMaxAge     time.Duration `name:"checkpoint-max-age" help:"Maximum age of a checkpoint before refusing to resume from it" optional:"" default:"168h"`
 	ChecksumYieldTimeout time.Duration `name:"checksum-yield-timeout" help:"Maximum duration for a single checksum pass before yielding to release long-running REPEATABLE READ transactions (reduces InnoDB HLL growth)" optional:"" default:"24h"`
+	// A pass that repaired at most this many chunks, each of which re-read
+	// clean afterwards, ends the checksum instead of costing a second full
+	// pass -- on a 100M-row table that pass is most of a day. 0 keeps the
+	// original rule. The trade-off is written at checksum.confirmedRepairsSuffice.
+	ChecksumMaxConfirmedRepairs int `name:"checksum-max-confirmed-repairs" help:"End the checksum without a second full pass when a pass repaired at most this many chunks and each re-read clean afterwards (0 = always run the second pass)" optional:"" default:"0"`
 
 	// MaxCommitLatency throttles when observed commit latency exceeds this
 	// threshold. Currently auto-enabled only on Aurora (auto-detected); the
@@ -152,6 +157,11 @@ func (m *Migration) normalizeOptions() (stmts []*statement.AbstractStatement, er
 	}
 	if m.ChecksumYieldTimeout == 0 {
 		m.ChecksumYieldTimeout = checksum.DefaultYieldTimeout
+	}
+	// Refused here, at startup, rather than left to checksum.NewChecker, which
+	// would refuse it too -- but only once the copy is over, hours or days in.
+	if m.ChecksumMaxConfirmedRepairs < 0 {
+		return nil, errors.New("--checksum-max-confirmed-repairs must be 0 or more")
 	}
 
 	if err := m.normalizeConnectionOptions(); err != nil {

@@ -118,6 +118,12 @@ type CheckerConfig struct {
 	MaxRetries      int
 	Applier         applier.Applier // optional; indicates it is a distributed checker
 	YieldTimeout    time.Duration   // maximum duration for a single checksum pass before yielding to release long-running transactions
+	// MaxConfirmedRepairs lets a pass that repaired chunks end the checksum
+	// without a second full pass, when it repaired at most this many chunks
+	// and every one of them re-read clean on a fresh snapshot afterwards.
+	// 0, the default, keeps the original rule: any repair costs a full second
+	// pass. SingleChecker only; see confirmedRepairsSuffice for the reasoning.
+	MaxConfirmedRepairs int
 }
 
 func NewCheckerDefaultConfig() *CheckerConfig {
@@ -155,6 +161,9 @@ func NewChecker(sourceDBs []*sql.DB, chunker table.Chunker, feeds []change.Sourc
 	if config.YieldTimeout == 0 {
 		config.YieldTimeout = DefaultYieldTimeout
 	}
+	if config.MaxConfirmedRepairs < 0 {
+		return nil, errors.New("max confirmed repairs must be 0 or more")
+	}
 	if config.Applier != nil {
 		return &DistributedChecker{
 			concurrency:    config.Concurrency,
@@ -170,14 +179,15 @@ func NewChecker(sourceDBs []*sql.DB, chunker table.Chunker, feeds []change.Sourc
 		}, nil
 	}
 	return &SingleChecker{
-		concurrency:    config.Concurrency,
-		db:             sourceDBs[0],
-		feed:           feeds[0],
-		chunker:        chunker,
-		dbConfig:       config.DBConfig,
-		logger:         config.Logger,
-		fixDifferences: config.FixDifferences,
-		maxRetries:     config.MaxRetries,
-		yieldTimeout:   config.YieldTimeout,
+		concurrency:         config.Concurrency,
+		db:                  sourceDBs[0],
+		feed:                feeds[0],
+		chunker:             chunker,
+		dbConfig:            config.DBConfig,
+		logger:              config.Logger,
+		fixDifferences:      config.FixDifferences,
+		maxRetries:          config.MaxRetries,
+		yieldTimeout:        config.YieldTimeout,
+		maxConfirmedRepairs: config.MaxConfirmedRepairs,
 	}, nil
 }

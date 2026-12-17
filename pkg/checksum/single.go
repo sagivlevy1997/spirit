@@ -57,6 +57,56 @@ type SingleChecker struct {
 	maxRetries            int
 	yieldTimeout          time.Duration
 	yieldsPerformed       atomic.Uint64 // number of yield/resume cycles performed
+	// The most repaired chunks a pass may have and still end the checksum
+	// without a second full pass. 0 means never. See confirmedRepairsSuffice.
+	maxConfirmedRepairs int
+}
+
+// confirmedRepairsSuffice decides whether a pass that repaired chunks may end
+// the checksum without another full pass. Pure, so the rule is pinned without
+// a database.
+//
+// The full second pass exists for two reasons, and this only answers one.
+//
+// The first is upstream's (block/spirit#928): a recopy can race the change
+// feed and leave the chunk wrong, so a repaired pass proves nothing about the
+// chunks it repaired. The re-read already answers that, chunk by chunk: after
+// the recopy, rereadChunkMatches compares the chunk on its OWN fresh snapshot,
+// and a match there means source and target were equal at that instant --
+// an orphan left by the race would show as a count mismatch. Equal at one
+// instant stays equal: every change still in the feed for those rows is
+// already in the source, and applying it in order lands the same rows.
+//
+// The second is a copier or applier that keeps writing wrong values. A repair
+// is SQL-side (REPLACE INTO .. SELECT) and fixes its chunk for good, but rows
+// changed later go through the same code that broke the first ones. Today a
+// pass with zero differences is what says that code has stopped breaking
+// rows; a clean re-read of the repaired chunks cannot say it, because the
+// next broken row can be anywhere.
+//
+// The cap is what is left of that second check, and it is a real trade:
+//
+//   - Pass 1 compares every row the copier wrote and every row the applier
+//     changed during the whole copy, which usually runs longer than a pass.
+//     A bug that breaks rows at any meaningful rate shows up there as many
+//     repaired chunks. quote_view's empty-BLOB bug (fork PR #4) hit 19-52% of
+//     rows: thousands of chunks, nowhere near any sensible cap.
+//   - A bug that broke at most `max` chunks' worth of rows over the whole copy
+//     no longer fails the migration. Today it fails if it strikes again
+//     during the next pass. That is the detection this gives up.
+//
+// So it is opt-in (`max` 0 keeps the old rule), and any repair that did NOT
+// re-read clean -- still different, or unreadable -- keeps the full pass.
+//
+// Precedent, not justification: since fork PR #3 a pass interrupted by a
+// restart already resumes past its verified repairs, so a restarted pass is
+// judged only on the part after the restart. This makes the same judgement
+// without needing the restart.
+func confirmedRepairsSuffice(repaired, unverified uint64, max int) bool {
+	if max <= 0 || repaired == 0 || unverified != 0 {
+		return false
+	}
+	return repaired <= uint64(max)
 }
 
 var _ Checker = (*SingleChecker)(nil)
@@ -516,6 +566,16 @@ func (c *SingleChecker) Run(ctx context.Context) error {
 		// We want to know it passed without finding differences.
 		if c.differencesFound.Load() == 0 {
 			c.logger.Info("checksum passed")
+			return nil
+		}
+		// A few repairs, each re-read clean on its own fresh snapshot: the
+		// pass has already proved the repaired chunks right, and another full
+		// pass would re-read every other chunk to say so again. The message
+		// must not contain any phrase the app reads as a repair or a failure
+		// (spirit_status._CHECKSUM_REPAIR_PHRASES, "on every attempt").
+		if repaired, unverified := c.differencesFound.Load(), c.unverifiedDifferences.Load(); confirmedRepairsSuffice(repaired, unverified, c.maxConfirmedRepairs) {
+			c.logger.Info("checksum passed after repairs that re-read clean",
+				"repairedChunks", repaired, "maxConfirmedRepairs", c.maxConfirmedRepairs, "attempt", attempt)
 			return nil
 		}
 		// Differences were found and (because we got here) recopied. Record
