@@ -76,7 +76,11 @@ type Migration struct {
 	// clean afterwards, ends the checksum instead of costing a second full
 	// pass -- on a 100M-row table that pass is most of a day. 0 keeps the
 	// original rule. The trade-off is written at checksum.confirmedRepairsSuffice.
-	ChecksumMaxConfirmedRepairs int `name:"checksum-max-confirmed-repairs" help:"End the checksum without a second full pass when a pass repaired at most this many chunks and each re-read clean afterwards (0 = always run the second pass)" optional:"" default:"0"`
+	//
+	// On by default on the command line (10), which is how the Wix app runs
+	// spirit. A Migration built in Go starts at 0, the original rule, so the
+	// upstream tests that build one keep testing the full second pass.
+	ChecksumMaxConfirmedRepairs int `name:"checksum-max-confirmed-repairs" help:"End the checksum without a second full pass when a pass repaired at most this many chunks and each re-read clean afterwards (0 = always run the second pass)" optional:"" default:"10"`
 
 	// MaxCommitLatency throttles when observed commit latency exceeds this
 	// threshold. Currently auto-enabled only on Aurora (auto-detected); the

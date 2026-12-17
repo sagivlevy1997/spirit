@@ -95,8 +95,9 @@ type SingleChecker struct {
 //     no longer fails the migration. Today it fails if it strikes again
 //     during the next pass. That is the detection this gives up.
 //
-// So it is opt-in (`max` 0 keeps the old rule), and any repair that did NOT
-// re-read clean -- still different, or unreadable -- keeps the full pass.
+// So the cap is small (10 by default on the command line; 0 keeps the old
+// rule), and any repair that did NOT re-read clean -- still different, or
+// unreadable -- keeps the full pass.
 //
 // Precedent, not justification: since fork PR #3 a pass interrupted by a
 // restart already resumes past its verified repairs, so a restarted pass is

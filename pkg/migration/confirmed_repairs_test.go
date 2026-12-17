@@ -3,6 +3,7 @@ package migration
 import (
 	"testing"
 
+	"github.com/alecthomas/kong"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -17,7 +18,26 @@ func TestChecksumMaxConfirmedRepairsReachesTheChecker(t *testing.T) {
 
 	off := &Runner{migration: &Migration{}}
 	assert.Zero(t, off.initialCheckerConfig().MaxConfirmedRepairs,
-		"the default must stay 0, which keeps the full second pass")
+		"a Migration built in Go must start at 0, the original rule")
+}
+
+// The command line is how the app runs spirit, so the default it gets is the
+// tag's, parsed the way cmd/spirit parses it.
+func TestChecksumMaxConfirmedRepairsDefaultsToTenOnTheCommandLine(t *testing.T) {
+	t.Parallel()
+	parse := func(args ...string) int {
+		var cli struct {
+			Migrate Migration `cmd:""`
+		}
+		parser, err := kong.New(&cli)
+		require.NoError(t, err)
+		_, err = parser.Parse(append([]string{"migrate", "--table", "t1", "--alter", "ENGINE=INNODB"}, args...))
+		require.NoError(t, err)
+		return cli.Migrate.ChecksumMaxConfirmedRepairs
+	}
+	assert.Equal(t, 10, parse())
+	assert.Equal(t, 0, parse("--checksum-max-confirmed-repairs=0"), "0 must still turn it off")
+	assert.Equal(t, 3, parse("--checksum-max-confirmed-repairs=3"))
 }
 
 func TestChecksumMaxConfirmedRepairsMustNotBeNegative(t *testing.T) {
