@@ -469,6 +469,14 @@ func (t *chunkerComposite) Progress() (uint64, uint64, uint64) {
 func (t *chunkerComposite) KeyAboveHighWatermark(key0 any) bool {
 	t.Lock()
 	defer t.Unlock()
+	return t.keyAboveHighWatermark([]any{key0})
+}
+
+// keyAboveHighWatermark answers KeyAboveHighWatermark (key holds only key0)
+// and KeyTupleAboveHighWatermark (key is the whole row key). Caller holds
+// t.Lock.
+func (t *chunkerComposite) keyAboveHighWatermark(key []any) bool {
+	key0 := key[0]
 
 	// We haven't claimed any range yet (no chunks dispatched, no resume
 	// checkpoint). The previous behavior returned TRUE here ("everything is
@@ -537,20 +545,28 @@ func (t *chunkerComposite) KeyAboveHighWatermark(key0 any) bool {
 		// SELECT's snapshot. Return FALSE so the change is buffered.
 		return false
 	}
-	// We only see key[0] here, but chunkPtrs is the full tuple upper bound
-	// of all dispatched chunks. Only a strictly greater key[0] guarantees
-	// the whole tuple sorts above every dispatched chunk: with chunkPtrs =
-	// (5, 100) the tuple (5, 50) is below the watermark even though key[0]
-	// == chunkPtrs[0], so equality is ambiguous and must buffer (return
-	// FALSE) per the contract. For single-column keys equality could safely
-	// be discarded instead, but buffering it is also safe (flush-time
-	// watermark logic handles it) and not worth a separate branch.
-	above, err := keyDatum.GreaterThan(t.chunkPtrs[0])
-	if err != nil {
-		t.logger.Error("comparing chunkPtrs[0] in KeyAboveHighWatermark", "error", err)
+	// chunkPtrs is the full tuple upper bound of all dispatched chunks, and
+	// only a key that sorts strictly above it is unambiguous. With chunkPtrs
+	// = (5, 100), key0 = 5 alone cannot tell (5, 50), which is below, from
+	// (5, 150), which is above, so equality buffers (returns FALSE) per the
+	// contract. With the whole key the next columns decide; equality on
+	// every column compared still buffers. For single-column keys equality
+	// could safely be discarded instead, but buffering it is also safe
+	// (flush-time watermark logic handles it) and not worth a separate
+	// branch.
+	//
+	// The checkpointHighPtr guard above stays on key0, because that is all
+	// it holds. So a resumed run whose first column is numeric and constant
+	// still buffers every change, as before. One whose first column is not
+	// numeric has no guard at all (MaxValue is nil for it), for the whole
+	// key as for key0: a change to a row copied before the resume, above the
+	// restored chunkPtrs, can be discarded here, and the checksum repairs
+	// it.
+	cmp, ok := t.compareKeyPrefix(key, t.chunkPtrs)
+	if !ok {
 		return false
 	}
-	return above
+	return cmp > 0
 }
 
 // KeyBelowLowWatermark checks if a key is below the low watermark.
@@ -564,7 +580,13 @@ func (t *chunkerComposite) KeyAboveHighWatermark(key0 any) bool {
 func (t *chunkerComposite) KeyBelowLowWatermark(key0 any) bool {
 	t.Lock()
 	defer t.Unlock()
+	return t.keyBelowLowWatermark([]any{key0})
+}
 
+// keyBelowLowWatermark answers KeyBelowLowWatermark (key holds only key0)
+// and KeyTupleBelowLowWatermark (key is the whole row key). Caller holds
+// t.Lock.
+func (t *chunkerComposite) keyBelowLowWatermark(key []any) bool {
 	// Once the final chunk has been dispatched AND every dispatched chunk
 	// has been returned via Feedback(), the entire key space has been
 	// copied and committed, so everything is below the low watermark.
@@ -589,23 +611,52 @@ func (t *chunkerComposite) KeyBelowLowWatermark(key0 any) bool {
 		return false
 	}
 
-	// Convert key0 to Datum for comparison
-	keyDatum, err := NewDatum(key0, t.watermark.UpperBound.Value[0].Tp)
-	if err != nil {
-		// If we can't convert the key, return false (assume not below watermark)
-		t.logger.Error("failed to create keyDatum in KeyBelowLowWatermark", "key", key0, "error", err)
+	// The key is below the watermark when it sorts strictly below
+	// t.watermark.UpperBound, the exclusive end of the contiguously
+	// committed range. Equality on every column compared is not below.
+	cmp, ok := t.compareKeyPrefix(key, t.watermark.UpperBound.Value)
+	if !ok {
 		return false
 	}
+	return cmp < 0
+}
 
-	// Key is below watermark if watermark.UpperBound[0] > key
-	// Use GreaterThan which supports all types (numeric, string, temporal)
-	// t.watermark.UpperBound represents the maximum value that has been safely copied in that chunk
-	below, err := t.watermark.UpperBound.Value[0].GreaterThan(keyDatum)
-	if err != nil {
-		t.logger.Error("comparing watermark in KeyBelowLowWatermark", "error", err)
-		return false
+// compareKeyPrefix compares a row key with a chunk boundary over the leading
+// columns they share: -1, 0 or +1, and ok=false when a value cannot be
+// converted or compared, which the callers answer with FALSE. Caller holds
+// t.Lock.
+//
+// The row key is in t.Ti.KeyColumns order and the boundary in t.chunkKeys
+// order. Columns are compared while those orders agree. On the first column
+// the comparison is made whatever the orders (it is what the key0 questions
+// have always compared), so key0 alone, or a chunk key on another index,
+// behaves exactly as it did. 0 means equal on every column compared, which
+// for a longer boundary is "cannot tell": both callers then answer FALSE.
+func (t *chunkerComposite) compareKeyPrefix(key []any, bound []Datum) (int, bool) {
+	if len(key) == 0 || len(bound) == 0 {
+		return 0, false
 	}
-	return below
+	n := 1
+	for n < len(key) && n < len(bound) && n < len(t.chunkKeys) && n < len(t.Ti.KeyColumns) &&
+		t.chunkKeys[0] == t.Ti.KeyColumns[0] && t.chunkKeys[n] == t.Ti.KeyColumns[n] {
+		n++
+	}
+	for i := range n {
+		keyDatum, err := NewDatum(key[i], bound[i].Tp)
+		if err != nil {
+			t.logger.Error("failed to create key datum for a watermark comparison", "key", key[i], "column", i, "error", err)
+			return 0, false
+		}
+		cmp, err := keyDatum.compare(bound[i])
+		if err != nil {
+			t.logger.Error("comparing a key with a watermark", "column", i, "error", err)
+			return 0, false
+		}
+		if cmp != 0 {
+			return cmp, true
+		}
+	}
+	return 0, true
 }
 
 // SetKey allows you to chunk on a secondary index, and not the primary key.
@@ -651,4 +702,26 @@ func (t *chunkerComposite) Tables() []*TableInfo {
 
 func (t *chunkerComposite) ColumnMapping() *ColumnMapping {
 	return t.columnMapping
+}
+
+var _ KeyTupleWatermarks = &chunkerComposite{}
+
+// KeyTupleAboveHighWatermark: see KeyTupleWatermarks.
+func (t *chunkerComposite) KeyTupleAboveHighWatermark(key []any) bool {
+	if len(key) == 0 {
+		return false
+	}
+	t.Lock()
+	defer t.Unlock()
+	return t.keyAboveHighWatermark(key)
+}
+
+// KeyTupleBelowLowWatermark: see KeyTupleWatermarks.
+func (t *chunkerComposite) KeyTupleBelowLowWatermark(key []any) bool {
+	if len(key) == 0 {
+		return false
+	}
+	t.Lock()
+	defer t.Unlock()
+	return t.keyBelowLowWatermark(key)
 }

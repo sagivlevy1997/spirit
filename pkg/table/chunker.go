@@ -60,6 +60,20 @@ type MappedChunker interface {
 	KeyBelowLowWatermark(key0 any) bool
 }
 
+// KeyTupleWatermarks asks the questions of KeyAboveHighWatermark and
+// KeyBelowLowWatermark about the whole row key, in the table's KeyColumns
+// order, rather than its first column. A change stream uses it when the
+// chunker offers it. Every method must return FALSE when it cannot tell.
+//
+// A multi-column key's first column alone cannot answer for a row whose
+// first column equals the watermark's. When that column is constant (a
+// tenant_id of 0x00…0 on every row, Wix, 2026-12-20) it can never answer, and
+// the change stream keeps every change until the copy ends.
+type KeyTupleWatermarks interface {
+	KeyTupleAboveHighWatermark(key []any) bool
+	KeyTupleBelowLowWatermark(key []any) bool
+}
+
 // ChunkerConfig holds optional configuration for creating a Chunker.
 // Only the source table (passed as the first argument to NewChunker) is required;
 // all other fields have sensible defaults.
