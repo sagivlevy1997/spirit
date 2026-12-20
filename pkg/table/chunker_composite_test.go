@@ -1880,3 +1880,81 @@ func TestCompositeChunkerReservedWordTableName(t *testing.T) {
 	}
 	require.NoError(t, chunker.Close())
 }
+
+// TestCompositeChunkerKeyTupleWatermarksConstantFirstColumn: production,
+// 2026-12-20. Three tables whose PRIMARY KEY was (tenant_id, entity_id) and
+// whose tenant_id was 0x00…0 on every row. The key0 questions cannot answer
+// for such a key (key0 always equals the watermark's first column), so the
+// change stream kept every change until the copy ended, parked its binlog
+// reader on the soft memory limit for days, and then found the source had
+// purged the binlogs it needed. The full-key questions must answer for it.
+func TestCompositeChunkerKeyTupleWatermarksConstantFirstColumn(t *testing.T) {
+	testutils.RunSQL(t, "DROP TABLE IF EXISTS composite_tuple_wm_t1")
+	testutils.RunSQL(t, `CREATE TABLE composite_tuple_wm_t1 (
+		tenant_id binary(16) NOT NULL,
+		entity_id varchar(36) NOT NULL,
+		PRIMARY KEY (tenant_id, entity_id)
+	)`)
+	testutils.RunSQL(t, `INSERT INTO composite_tuple_wm_t1 (tenant_id, entity_id)
+		WITH RECURSIVE seq AS (
+			SELECT 0 AS n
+			UNION ALL
+			SELECT n + 1 FROM seq WHERE n < 999
+		)
+		SELECT UNHEX(REPEAT('00', 16)), LPAD(k.k * 1000 + seq.n + 1, 8, '0')
+		FROM seq, (SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2) k`)
+
+	db, err := sql.Open("mysql", testutils.DSN())
+	require.NoError(t, err)
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Logf("failed to close db: %v", err)
+		}
+	}()
+
+	tbl := NewTableInfo(db, "test", "composite_tuple_wm_t1")
+	require.NoError(t, tbl.SetInfo(t.Context()))
+
+	chunker, err := NewChunker(tbl, ChunkerConfig{})
+	require.NoError(t, err)
+	comp := chunker.(*chunkerComposite)
+	comp.SetDynamicChunking(false)
+	require.NoError(t, comp.Open())
+	comp.chunkSize = 1000
+
+	var tuples KeyTupleWatermarks = comp
+	tenant := string(make([]byte, 16)) // a BINARY(16) column arrives from the binlog as its raw bytes
+	key := func(entity string) []any { return []any{tenant, entity} }
+
+	chunk1, err := comp.Next()
+	require.NoError(t, err)
+	require.Equal(t, "00001001", chunk1.UpperBound.Value[1].Val)
+
+	// key0 alone cannot tell: the first column equals the watermark's.
+	require.False(t, comp.KeyAboveHighWatermark(tenant))
+	require.False(t, comp.KeyBelowLowWatermark(tenant))
+
+	// Above the dispatched bound: the copier reads it later, discard.
+	require.True(t, tuples.KeyTupleAboveHighWatermark(key("00002000")))
+	// The bound itself and anything below it: buffer.
+	require.False(t, tuples.KeyTupleAboveHighWatermark(key("00001001")))
+	require.False(t, tuples.KeyTupleAboveHighWatermark(key("00000500")))
+	// Nothing has been committed yet, so nothing is below.
+	require.False(t, tuples.KeyTupleBelowLowWatermark(key("00000500")))
+
+	comp.Feedback(chunk1, time.Millisecond, 1000)
+
+	// Committed: write it now.
+	require.True(t, tuples.KeyTupleBelowLowWatermark(key("00000500")))
+	require.True(t, tuples.KeyTupleBelowLowWatermark(key("00001000")))
+	// The exclusive upper bound and above it: not copied yet.
+	require.False(t, tuples.KeyTupleBelowLowWatermark(key("00001001")))
+	require.False(t, tuples.KeyTupleBelowLowWatermark(key("00002000")))
+
+	// A larger first column still decides on its own.
+	other := string(append(make([]byte, 15), 1))
+	require.True(t, tuples.KeyTupleAboveHighWatermark([]any{other, "00000001"}))
+	require.False(t, tuples.KeyTupleBelowLowWatermark([]any{other, "00000001"}))
+
+	require.NoError(t, comp.Close())
+}

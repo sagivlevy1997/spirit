@@ -2116,3 +2116,87 @@ func TestBufferedMapWideRowsFlushSplitsStatements(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, srcSum, dstSum, "source and destination must match after a split flush")
 }
+
+// TestBufferedMapConstantFirstKeyColumn: production, 2026-12-20. PRIMARY KEY
+// (tenant_id, entity_id) with tenant_id 0x00…0 on every row. Asked about
+// key[0] alone, the chunker could never say a change was above the copy (so
+// none was discarded) or below it (so none was written). The buffer filled to
+// its soft limit in minutes and parked the binlog reader for the rest of the
+// copy. Asked about the whole key, it discards what the copier will read and
+// writes what it has committed, and holds only the chunk in flight.
+func TestBufferedMapConstantFirstKeyColumn(t *testing.T) {
+	t1 := `CREATE TABLE subscription_test (
+		tenant_id BINARY(16) NOT NULL,
+		entity_id VARCHAR(36) NOT NULL,
+		name VARCHAR(255) NOT NULL,
+		PRIMARY KEY (tenant_id, entity_id)
+	)`
+	t2 := `CREATE TABLE _subscription_test_new (
+		tenant_id BINARY(16) NOT NULL,
+		entity_id VARCHAR(36) NOT NULL,
+		name VARCHAR(255) NOT NULL,
+		PRIMARY KEY (tenant_id, entity_id)
+	)`
+	srcTable, dstTable := setupTestTables(t, t1, t2)
+	testutils.RunSQL(t, fmt.Sprintf(`INSERT INTO %s (tenant_id, entity_id, name)
+		WITH RECURSIVE seq AS (SELECT 0 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < 999)
+		SELECT UNHEX(REPEAT('00', 16)), LPAD(k.k * 1000 + seq.n + 1, 8, '0'), 'v1'
+		FROM seq, (SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2) k`, srcTable.QuotedTableName))
+
+	db, err := dbconn.New(testutils.DSN(), dbconn.NewDBConfig())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	// setupTestTables closes its own handle; the chunker reads through this one.
+	src := table.NewTableInfo(db, "test", srcTable.TableName)
+	require.NoError(t, src.SetInfo(t.Context()))
+	dst := table.NewTableInfo(db, "test", dstTable.TableName)
+	require.NoError(t, dst.SetInfo(t.Context()))
+
+	cfg, err := mysql2.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	applierInstance, err := applier.NewSingleTargetApplier(applier.Target{DB: db, KeyRange: "0", Config: cfg},
+		applier.NewApplierDefaultConfig())
+	require.NoError(t, err)
+
+	chunker, err := table.NewChunker(src, table.ChunkerConfig{NewTable: dst})
+	require.NoError(t, err)
+	require.NoError(t, chunker.Open())
+	chunk1, err := chunker.Next() // rows 00000001 .. 00001000
+	require.NoError(t, err)
+	chunker.Feedback(chunk1, time.Millisecond, 1000) // committed
+	_, err = chunker.Next()                          // rows 00001001 .. 00002000: dispatched, still in flight
+	require.NoError(t, err)
+
+	sub := &bufferedMap{
+		logger:                slog.Default(),
+		applier:               applierInstance,
+		table:                 src,
+		newTable:              dst,
+		changes:               make(map[string]bufferedChange),
+		chunker:               chunker.(table.MappedChunker),
+		watermarkOptimization: true,
+		pkIsMemoryComparable:  false, // a VARCHAR in the key: map mode during the copy
+	}
+	sub.cond = sync.NewCond(&sub.Mutex)
+
+	tenant := string(make([]byte, 16))
+	change := func(entity string) {
+		sub.HasChanged([]any{tenant, entity}, []any{tenant, entity, "v2"}, false)
+	}
+	change("00000500") // committed: written at the next flush
+	change("00001500") // in flight: held
+	change("00002500") // not dispatched yet: the copier will read it, discarded
+
+	require.Equal(t, 2, sub.Length(), "the change above the copy is discarded")
+	require.Equal(t, int64(1), sub.keysDroppedAbove.Load())
+
+	allFlushed, err := sub.Flush(t.Context(), false, nil)
+	require.NoError(t, err)
+	require.False(t, allFlushed)
+	require.Equal(t, 1, sub.Length(), "only the in-flight change is held")
+
+	var name string
+	require.NoError(t, db.QueryRowContext(t.Context(), fmt.Sprintf(
+		"SELECT name FROM %s WHERE entity_id = '00000500'", dst.QuotedTableName)).Scan(&name))
+	require.Equal(t, "v2", name)
+}

@@ -391,7 +391,7 @@ func (s *bufferedMap) HasChanged(key, row []any, deleted bool) {
 	// We then disable the optimization after the copier phase has finished.
 	// Watermark drops happen before the soft-limit wait — those rows never
 	// enter the buffer, so there is no point parking on their behalf.
-	if s.watermarkOptimizationEnabled() && s.chunker.KeyAboveHighWatermark(key[0]) {
+	if s.watermarkOptimizationEnabled() && s.keyAboveHighWatermark(key) {
 		s.keysDroppedAbove.Add(1)
 		s.logger.Debug("key above watermark", "key", key[0])
 		return
@@ -520,7 +520,7 @@ func (s *bufferedMap) flushMapLocked(ctx context.Context, underLock bool, locks 
 		// are still being copied (KeyBelowLowWatermark returns false). It is
 		// only safe to skip when we are not under cutover lock and the caller
 		// has not asked us to drain everything (bypassWatermark).
-		if applyWatermarkFilter && !s.chunker.KeyBelowLowWatermark(change.originalKey[0]) {
+		if applyWatermarkFilter && !s.keyBelowLowWatermark(change.originalKey) {
 			s.keysSkippedBelow.Add(1)
 			s.logger.Debug("key not below watermark", "key", change.originalKey[0])
 			allChangesFlushed = false
@@ -689,6 +689,26 @@ func (s *bufferedMap) flushQueueLocked(ctx context.Context, underLock bool, lock
 // is enabled. This is already called under a mutex.
 func (s *bufferedMap) watermarkOptimizationEnabled() bool {
 	return s.watermarkOptimization && s.chunker != nil
+}
+
+// keyAboveHighWatermark and keyBelowLowWatermark ask the chunker about the
+// whole row key when it can answer for it (table.KeyTupleWatermarks), and
+// about key[0] otherwise. Asked about key[0] alone, a chunker on a key whose
+// first column is constant can never answer TRUE: nothing is discarded,
+// nothing is written, and the buffer parks the binlog reader on its soft
+// limit until the copy ends (Wix, 2026-12-20).
+func (s *bufferedMap) keyAboveHighWatermark(key []any) bool {
+	if tuples, ok := s.chunker.(table.KeyTupleWatermarks); ok {
+		return tuples.KeyTupleAboveHighWatermark(key)
+	}
+	return s.chunker.KeyAboveHighWatermark(key[0])
+}
+
+func (s *bufferedMap) keyBelowLowWatermark(key []any) bool {
+	if tuples, ok := s.chunker.(table.KeyTupleWatermarks); ok {
+		return tuples.KeyTupleBelowLowWatermark(key)
+	}
+	return s.chunker.KeyBelowLowWatermark(key[0])
 }
 
 // Close releases any HasChanged caller parked on the soft memory limit so
