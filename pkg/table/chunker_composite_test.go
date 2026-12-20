@@ -1958,3 +1958,67 @@ func TestCompositeChunkerKeyTupleWatermarksConstantFirstColumn(t *testing.T) {
 
 	require.NoError(t, comp.Close())
 }
+
+// A migration that changes the primary key copies on a key both tables share
+// (TableInfo.UseKey). Here the new table's primary key starts with entity_id
+// and the shared key with a binary tenant_id, the same on every row. Resuming,
+// OpenAtWatermark seeded checkpointHighPtr from the new table's MaxValue, which
+// still held max(entity_id) from its primary key: UseKey skips min/max for a
+// binary first column without clearing the old ones. Every comparison of a
+// tenant_id with it failed on the type, and every binlog change was buffered
+// (production, 2026-12-16: 175k errors in 4 minutes, then the reader parked).
+func TestCompositeResumeOnASharedKeyWithABinaryFirstColumn(t *testing.T) {
+	testutils.RunSQL(t, "DROP TABLE IF EXISTS composite_resume_shared_src, composite_resume_shared_dst")
+	testutils.RunSQL(t, `CREATE TABLE composite_resume_shared_src (
+		tenant_id binary(16) NOT NULL,
+		entity_id varchar(36) NOT NULL,
+		PRIMARY KEY (tenant_id, entity_id)
+	)`)
+	testutils.RunSQL(t, `CREATE TABLE composite_resume_shared_dst (
+		tenant_id binary(16) NOT NULL,
+		entity_id varchar(36) NOT NULL,
+		PRIMARY KEY (entity_id),
+		UNIQUE KEY tmp (tenant_id, entity_id)
+	)`)
+	testutils.RunSQL(t, `INSERT INTO composite_resume_shared_src (tenant_id, entity_id)
+		WITH RECURSIVE seq AS (
+			SELECT 0 AS n
+			UNION ALL
+			SELECT n + 1 FROM seq WHERE n < 999
+		)
+		SELECT UNHEX(REPEAT('00', 16)), LPAD(k.k * 1000 + seq.n + 1, 8, '0')
+		FROM seq, (SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2) k`)
+	// Copied before the interruption.
+	testutils.RunSQL(t, `INSERT INTO composite_resume_shared_dst
+		SELECT * FROM composite_resume_shared_src WHERE entity_id <= '00001500'`)
+
+	db, err := sql.Open("mysql", testutils.DSN())
+	require.NoError(t, err)
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Logf("failed to close db: %v", err)
+		}
+	}()
+
+	srcTable := NewTableInfo(db, "test", "composite_resume_shared_src")
+	require.NoError(t, srcTable.SetInfo(t.Context()))
+	dstTable := NewTableInfo(db, "test", "composite_resume_shared_dst")
+	require.NoError(t, dstTable.SetInfo(t.Context()))
+	require.False(t, dstTable.MaxValue().IsNil(), "the new table's primary key starts with a varchar, which has a max")
+	// As migration.resolveSharedKey does.
+	require.NoError(t, srcTable.UseKey(t.Context(), "PRIMARY"))
+	require.NoError(t, dstTable.UseKey(t.Context(), "tmp"))
+	require.True(t, dstTable.MaxValue().IsNil(), "a binary first column has no max, and the primary key's must not stay")
+	require.True(t, dstTable.MinValue().IsNil())
+
+	chunker, err := NewChunker(srcTable, ChunkerConfig{NewTable: dstTable})
+	require.NoError(t, err)
+	comp := chunker.(*chunkerComposite)
+	watermark := `{"ChunkJSON":"{\"Key\":[\"tenant_id\",\"entity_id\"],\"ChunkSize\":1000,\"LowerBound\":{\"Value\":[\"0x00000000000000000000000000000000\",\"00001001\"],\"Inclusive\":true},\"UpperBound\":{\"Value\":[\"0x00000000000000000000000000000000\",\"00002001\"],\"Inclusive\":false}}","RowsCopied":1000}`
+	require.NoError(t, comp.OpenAtWatermark(watermark))
+
+	tenant := string(make([]byte, 16))
+	require.True(t, comp.KeyTupleAboveHighWatermark([]any{tenant, "00002500"}),
+		"a change above the copy is dropped, not buffered on a failed comparison")
+	require.False(t, comp.KeyTupleAboveHighWatermark([]any{tenant, "00000500"}))
+}
