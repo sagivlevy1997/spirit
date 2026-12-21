@@ -453,6 +453,16 @@ func (t *TableInfo) PrimaryKeyIsMemoryComparable() error {
 // It only really applies to KeyColumns[0], since across composite keys
 // there could be inter-dependencies between columns.
 func (t *TableInfo) setMinMax(ctx context.Context) error {
+	// A first column that gets no min/max must not keep the ones another
+	// column left. UseKey moves a table onto another key and calls this
+	// again: a new table whose primary key began with a varchar kept that
+	// column's max after moving onto a key that begins with a binary one,
+	// and a resume then compared the binary key with it, failed on every
+	// comparison and buffered every binlog change (Wix, 2026-12-20).
+	if t.keyDatums[0] == binaryType || isBITType(t.keyColumnsMySQLTp[0]) {
+		t.minValue = NewNilDatum(t.keyDatums[0])
+		t.maxValue = NewNilDatum(t.keyDatums[0])
+	}
 	if t.keyDatums[0] == binaryType {
 		return nil // we don't min/max binary types for now.
 	}

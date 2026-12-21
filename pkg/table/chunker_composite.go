@@ -556,12 +556,12 @@ func (t *chunkerComposite) keyAboveHighWatermark(key []any) bool {
 	// branch.
 	//
 	// The checkpointHighPtr guard above stays on key0, because that is all
-	// it holds. So a resumed run whose first column is numeric and constant
-	// still buffers every change, as before. One whose first column is not
-	// numeric has no guard at all (MaxValue is nil for it), for the whole
-	// key as for key0: a change to a row copied before the resume, above the
-	// restored chunkPtrs, can be discarded here, and the checksum repairs
-	// it.
+	// it holds. So a resumed run whose first column is constant still
+	// buffers every change, as before, unless that column is binary (or
+	// BIT): it has no guard at all (MaxValue is nil for it, see setMinMax),
+	// for the whole key as for key0. A change to a row copied before the
+	// resume, above the restored chunkPtrs, can then be discarded here, and
+	// the checksum repairs it.
 	cmp, ok := t.compareKeyPrefix(key, t.chunkPtrs)
 	if !ok {
 		return false
