@@ -678,3 +678,34 @@ func TestOptimisticChunkerReservedWordTableName(t *testing.T) {
 
 	require.NoError(t, opt.Close())
 }
+
+// KeyAboveDispatchedChunks is KeyAboveHighWatermark without the resume guard:
+// on a resume, keys up to the new table's max are guarded, because their rows
+// may already be there.
+func TestOptimisticKeyAboveDispatchedChunks(t *testing.T) {
+	t1 := newTableInfo4Test("test", "events")
+	t1.minValue = Datum{Val: int64(1), Tp: signedType}
+	t1.maxValue = Datum{Val: int64(10000), Tp: signedType}
+	t1.EstimatedRows = 10000
+	t1.KeyColumns = []string{"id"}
+	t1.keyColumnsMySQLTp = []string{"bigint"}
+	t1.keyDatums = []datumTp{signedType}
+	t1.KeyIsAutoInc = true
+	t1.Columns = []string{"id", "name"}
+	t1.columnsMySQLTps = map[string]string{"id": "bigint"}
+
+	chunker, err := NewChunker(t1, ChunkerConfig{NewTable: t1, TargetChunkTime: 100 * time.Millisecond})
+	require.NoError(t, err)
+	opt := chunker.(*chunkerOptimistic)
+	require.False(t, opt.KeyAboveDispatchedChunks([]any{int64(5000)}), "nothing dispatched")
+
+	watermark := `{"Key":["id"],"ChunkSize":100,"LowerBound":{"Value": ["100"],"Inclusive":true},"UpperBound":{"Value": ["200"],"Inclusive":false}}`
+	require.NoError(t, chunker.OpenAtWatermark(watermark))
+	require.False(t, opt.KeyAboveHighWatermark(int64(5000)), "the guard: the row may be in the new table")
+	require.True(t, opt.KeyAboveDispatchedChunks([]any{int64(5000)}))
+	require.True(t, opt.KeyAboveDispatchedChunks([]any{int64(100)}), "the chunk pointer is the first key not dispatched")
+	require.False(t, opt.KeyAboveDispatchedChunks([]any{int64(99)}))
+
+	opt.finalChunkSent = true
+	require.False(t, opt.KeyAboveDispatchedChunks([]any{int64(5000)}), "once the final chunk is dispatched nothing is above")
+}

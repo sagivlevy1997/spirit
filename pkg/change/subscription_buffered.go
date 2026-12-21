@@ -155,6 +155,7 @@ type bufferedMap struct {
 	// Counters for the bookend log emitted on watermark-optimization transitions.
 	keysAdded        atomic.Int64
 	keysDroppedAbove atomic.Int64
+	keysWrittenAbove atomic.Int64
 	keysSkippedBelow atomic.Int64
 	timesParked      atomic.Int64 // HasChanged was parked at least once on the soft limit
 
@@ -521,10 +522,25 @@ func (s *bufferedMap) flushMapLocked(ctx context.Context, underLock bool, locks 
 		// only safe to skip when we are not under cutover lock and the caller
 		// has not asked us to drain everything (bypassWatermark).
 		if applyWatermarkFilter && !s.keyBelowLowWatermark(change.originalKey) {
-			s.keysSkippedBelow.Add(1)
-			s.logger.Debug("key not below watermark", "key", change.originalKey[0])
-			allChangesFlushed = false
-			continue
+			// A held change whose key sits above every dispatched chunk is
+			// written now: no copy write for that row is in flight, and the
+			// copier reads the row from the source only after this check,
+			// so after this change committed, and inserts it with INSERT
+			// IGNORE, which leaves the row written here alone. HasChanged
+			// holds such changes when it cannot place them: before the first
+			// chunk is dispatched, and on a resume under the guard for rows
+			// the new table may already hold (so they are written, never
+			// discarded). Kept until the copy reached their keys, they kept
+			// allChangesFlushed false and the binlog position in the
+			// checkpoint at the copy start: a restart late in a long copy
+			// then needed binlogs the source had purged (Wix, 2026-12-21).
+			if !s.keyAboveDispatchedChunks(change.originalKey) {
+				s.keysSkippedBelow.Add(1)
+				s.logger.Debug("key not below watermark", "key", change.originalKey[0])
+				allChangesFlushed = false
+				continue
+			}
+			s.keysWrittenAbove.Add(1)
 		}
 		// Cut the batch when either cap is reached: DefaultBatchSize rows,
 		// or the estimated rendered statement size would exceed the byte
@@ -704,6 +720,15 @@ func (s *bufferedMap) keyAboveHighWatermark(key []any) bool {
 	return s.chunker.KeyAboveHighWatermark(key[0])
 }
 
+// keyAboveDispatchedChunks: see table.DispatchedChunks. FALSE for a chunker
+// that cannot answer.
+func (s *bufferedMap) keyAboveDispatchedChunks(key []any) bool {
+	if c, ok := s.chunker.(table.DispatchedChunks); ok {
+		return c.KeyAboveDispatchedChunks(key)
+	}
+	return false
+}
+
 func (s *bufferedMap) keyBelowLowWatermark(key []any) bool {
 	if tuples, ok := s.chunker.(table.KeyTupleWatermarks); ok {
 		return tuples.KeyTupleBelowLowWatermark(key)
@@ -794,6 +819,7 @@ func (s *bufferedMap) SetWatermarkOptimization(ctx context.Context, enabled bool
 		"keys_added", s.keysAdded.Swap(0),
 		"keys_dropped_above_high", s.keysDroppedAbove.Swap(0),
 		"keys_skipped_not_below_low", s.keysSkippedBelow.Swap(0),
+		"keys_written_above_copy", s.keysWrittenAbove.Swap(0),
 		"times_parked_on_soft_limit", s.timesParked.Swap(0),
 		"delta_len", len(s.changes)+len(s.queue),
 		"size_bytes", s.sizeBytes,

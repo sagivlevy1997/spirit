@@ -621,6 +621,22 @@ func (t *chunkerComposite) keyBelowLowWatermark(key []any) bool {
 	return cmp < 0
 }
 
+// KeyAboveDispatchedChunks satisfies DispatchedChunks: the whole row key
+// sorts strictly above every chunk dispatched so far. It is the question
+// KeyTupleAboveHighWatermark asks without the checkpointHighPtr guard, so the
+// row may already be in the new table (copied before a resume). FALSE before
+// the first chunk, once the final chunk is dispatched, and when it cannot
+// tell.
+func (t *chunkerComposite) KeyAboveDispatchedChunks(key []any) bool {
+	t.Lock()
+	defer t.Unlock()
+	if len(t.chunkPtrs) == 0 || t.finalChunkSent {
+		return false
+	}
+	cmp, ok := t.compareKeyPrefix(key, t.chunkPtrs)
+	return ok && cmp > 0
+}
+
 // compareKeyPrefix compares a row key with a chunk boundary over the leading
 // columns they share: -1, 0 or +1, and ok=false when a value cannot be
 // converted or compared, which the callers answer with FALSE. Caller holds

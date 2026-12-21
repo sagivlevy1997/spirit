@@ -543,6 +543,31 @@ func (t *chunkerOptimistic) KeyAboveHighWatermark(key0 any) bool {
 	return above
 }
 
+// KeyAboveDispatchedChunks satisfies DispatchedChunks: the key is at or
+// above chunkPtr, the first key no dispatched chunk covers. It is the
+// question KeyAboveHighWatermark asks without the checkpointHighPtr guard, so
+// the row may already be in the new table (copied before a resume). FALSE
+// before the first chunk, once the final chunk is dispatched, and when it
+// cannot tell.
+func (t *chunkerOptimistic) KeyAboveDispatchedChunks(key []any) bool {
+	t.Lock()
+	defer t.Unlock()
+	if len(key) == 0 || t.chunkPtr.IsNil() || t.finalChunkSent {
+		return false
+	}
+	keyDatum, err := NewDatum(key[0], t.chunkPtr.Tp)
+	if err != nil {
+		t.logger.Error("failed to create datum in KeyAboveDispatchedChunks", "key", key[0], "error", err)
+		return false
+	}
+	above, err := keyDatum.GreaterThanOrEqual(t.chunkPtr)
+	if err != nil {
+		t.logger.Error("comparing chunkPtr in KeyAboveDispatchedChunks", "error", err)
+		return false
+	}
+	return above
+}
+
 // KeyBelowLowWatermark checks if the key is below the low watermark.
 // The Key in this context is really key[0], but the optimistic
 // chunker only supports single-column primary keys that are auto-increment,

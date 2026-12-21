@@ -2,6 +2,7 @@ package change
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -2124,6 +2125,139 @@ func TestBufferedMapWideRowsFlushSplitsStatements(t *testing.T) {
 // its soft limit in minutes and parked the binlog reader for the rest of the
 // copy. Asked about the whole key, it discards what the copier will read and
 // writes what it has committed, and holds only the chunk in flight.
+// heldChangesFixture is a source table whose first key column is the same on
+// every row, as a tenant_id often is, and its new table.
+func heldChangesFixture(t *testing.T, firstColumn string) (*table.TableInfo, *table.TableInfo, *sql.DB, applier.Applier) {
+	t1 := fmt.Sprintf(`CREATE TABLE subscription_test (
+		tenant_id %s NOT NULL,
+		entity_id VARCHAR(36) NOT NULL,
+		name VARCHAR(255) NOT NULL,
+		PRIMARY KEY (tenant_id, entity_id)
+	)`, firstColumn)
+	t2 := strings.Replace(t1, "subscription_test", "_subscription_test_new", 1)
+	srcTable, dstTable := setupTestTables(t, t1, t2)
+	testutils.RunSQL(t, fmt.Sprintf(`INSERT INTO %s (tenant_id, entity_id, name)
+		WITH RECURSIVE seq AS (SELECT 0 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < 999)
+		SELECT UNHEX(REPEAT('00', 16)), LPAD(k.k * 1000 + seq.n + 1, 8, '0'), 'v1'
+		FROM seq, (SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2) k`, srcTable.QuotedTableName))
+
+	db, err := dbconn.New(testutils.DSN(), dbconn.NewDBConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(db) })
+	src := table.NewTableInfo(db, "test", srcTable.TableName)
+	require.NoError(t, src.SetInfo(t.Context()))
+	dst := table.NewTableInfo(db, "test", dstTable.TableName)
+	require.NoError(t, dst.SetInfo(t.Context()))
+
+	cfg, err := mysql2.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	applierInstance, err := applier.NewSingleTargetApplier(applier.Target{DB: db, KeyRange: "0", Config: cfg},
+		applier.NewApplierDefaultConfig())
+	require.NoError(t, err)
+	return src, dst, db, applierInstance
+}
+
+func heldChangesSubscription(src, dst *table.TableInfo, a applier.Applier, chunker table.Chunker) *bufferedMap {
+	sub := &bufferedMap{
+		logger:                slog.Default(),
+		applier:               a,
+		table:                 src,
+		newTable:              dst,
+		changes:               make(map[string]bufferedChange),
+		chunker:               chunker.(table.MappedChunker),
+		watermarkOptimization: true,
+		pkIsMemoryComparable:  false, // a VARCHAR in the key: map mode during the copy
+	}
+	sub.cond = sync.NewCond(&sub.Mutex)
+	return sub
+}
+
+func nameIn(t *testing.T, db *sql.DB, tbl *table.TableInfo, entity string) string {
+	var name string
+	require.NoError(t, db.QueryRowContext(t.Context(), fmt.Sprintf(
+		"SELECT name FROM %s WHERE entity_id = ?", tbl.QuotedTableName), entity).Scan(&name))
+	return name
+}
+
+// TestBufferedMapWritesHeldChangesAboveTheCopy covers the changes read before
+// the copier dispatched its first chunk. KeyAboveHighWatermark cannot place
+// them yet, so they are held. Once chunks are dispatched, a held change whose
+// key is above all of them has no copy write in flight, so the flush writes
+// it. Held instead, it kept the flush from ever reporting everything flushed
+// until the copy reached its key, and the binlog position in the checkpoint
+// stayed at the copy start (Wix, 2026-12-21: a fresh 169M-row copy whose
+// checkpoint never moved).
+func TestBufferedMapWritesHeldChangesAboveTheCopy(t *testing.T) {
+	src, dst, db, a := heldChangesFixture(t, "BINARY(16)")
+	chunker, err := table.NewChunker(src, table.ChunkerConfig{NewTable: dst})
+	require.NoError(t, err)
+	require.NoError(t, chunker.Open())
+	sub := heldChangesSubscription(src, dst, a, chunker)
+
+	tenant := string(make([]byte, 16))
+	change := func(entity string) {
+		sub.HasChanged([]any{tenant, entity}, []any{tenant, entity, "v2"}, false)
+	}
+	// Before the first chunk: nothing can be placed, everything is held.
+	change("00000500")
+	change("00001500")
+	change("00002500")
+	require.Equal(t, 3, sub.Length())
+
+	chunk1, err := chunker.Next() // rows 00000001 .. 00001000
+	require.NoError(t, err)
+	chunker.Feedback(chunk1, time.Millisecond, 1000) // committed
+	chunk2, err := chunker.Next()                    // rows 00001001 .. 00002000: in flight
+	require.NoError(t, err)
+
+	allFlushed, err := sub.Flush(t.Context(), false, nil)
+	require.NoError(t, err)
+	require.False(t, allFlushed, "the change in the chunk in flight is still held")
+	require.Equal(t, 1, sub.Length(), "the changes below the copy and above every chunk are written")
+	require.Equal(t, int64(1), sub.keysWrittenAbove.Load())
+	require.Equal(t, "v2", nameIn(t, db, dst, "00000500"))
+	require.Equal(t, "v2", nameIn(t, db, dst, "00002500"))
+
+	chunker.Feedback(chunk2, time.Millisecond, 1000)
+	allFlushed, err = sub.Flush(t.Context(), false, nil)
+	require.NoError(t, err)
+	require.True(t, allFlushed, "nothing is held, so the binlog position can advance")
+	require.Equal(t, 0, sub.Length())
+}
+
+// TestBufferedMapWritesGuardedChangesAboveTheCopyOnResume covers a resumed
+// copy whose first key column is the same on every row and not binary. The
+// resume guard (the new table's max of that column) then covers every key, so
+// every change is held until the copy reaches its key, and the binlog
+// position in the checkpoint does not move for the rest of the copy. A row
+// above the restored chunk pointer may already be in the new table, copied
+// before the stop: its change must be written, not discarded. No copy write
+// can be in flight for it, so the flush writes it.
+func TestBufferedMapWritesGuardedChangesAboveTheCopyOnResume(t *testing.T) {
+	src, dst, db, a := heldChangesFixture(t, "VARCHAR(32)")
+	testutils.RunSQL(t, fmt.Sprintf(`UPDATE %s SET tenant_id = 'tenant'`, src.QuotedTableName))
+	// Copied before the stop, past the checkpoint's watermark.
+	testutils.RunSQL(t, fmt.Sprintf(`INSERT INTO %s SELECT * FROM %s WHERE entity_id <= '00002600'`,
+		dst.QuotedTableName, src.QuotedTableName))
+	require.NoError(t, src.SetInfo(t.Context()))
+	require.NoError(t, dst.SetInfo(t.Context()))
+
+	chunker, err := table.NewChunker(src, table.ChunkerConfig{NewTable: dst})
+	require.NoError(t, err)
+	watermark := `{"ChunkJSON":"{\"Key\":[\"tenant_id\",\"entity_id\"],\"ChunkSize\":1000,\"LowerBound\":{\"Value\":[\"tenant\",\"00001001\"],\"Inclusive\":true},\"UpperBound\":{\"Value\":[\"tenant\",\"00002001\"],\"Inclusive\":false}}","RowsCopied":1000}`
+	require.NoError(t, chunker.OpenAtWatermark(watermark))
+	sub := heldChangesSubscription(src, dst, a, chunker)
+
+	sub.HasChanged([]any{"tenant", "00002500"}, []any{"tenant", "00002500", "v2"}, false)
+	require.Equal(t, 1, sub.Length(), "the resume guard holds it: the row may be in the new table")
+
+	allFlushed, err := sub.Flush(t.Context(), false, nil)
+	require.NoError(t, err)
+	require.True(t, allFlushed, "nothing is held, so the binlog position can advance")
+	require.Equal(t, 0, sub.Length())
+	require.Equal(t, "v2", nameIn(t, db, dst, "00002500"), "written over the row copied before the stop")
+}
+
 func TestBufferedMapConstantFirstKeyColumn(t *testing.T) {
 	t1 := `CREATE TABLE subscription_test (
 		tenant_id BINARY(16) NOT NULL,

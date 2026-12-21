@@ -3,6 +3,7 @@ package table
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -2021,4 +2022,73 @@ func TestCompositeResumeOnASharedKeyWithABinaryFirstColumn(t *testing.T) {
 	require.True(t, comp.KeyTupleAboveHighWatermark([]any{tenant, "00002500"}),
 		"a change above the copy is dropped, not buffered on a failed comparison")
 	require.False(t, comp.KeyTupleAboveHighWatermark([]any{tenant, "00000500"}))
+}
+
+// KeyAboveDispatchedChunks is KeyTupleAboveHighWatermark without the resume
+// guard. On a resume whose first key column is the same on every row and not
+// binary, the guard (the new table's max of that column) covers every key, so
+// KeyTupleAboveHighWatermark never answers TRUE until the copy ends.
+func TestCompositeKeyAboveDispatchedChunks(t *testing.T) {
+	testutils.RunSQL(t, "DROP TABLE IF EXISTS composite_dispatched_src, composite_dispatched_dst")
+	testutils.RunSQL(t, `CREATE TABLE composite_dispatched_src (
+		tenant_id varchar(32) NOT NULL,
+		entity_id varchar(36) NOT NULL,
+		PRIMARY KEY (tenant_id, entity_id)
+	)`)
+	testutils.RunSQL(t, `CREATE TABLE composite_dispatched_dst LIKE composite_dispatched_src`)
+	testutils.RunSQL(t, `INSERT INTO composite_dispatched_src (tenant_id, entity_id)
+		WITH RECURSIVE seq AS (SELECT 0 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < 999)
+		SELECT 'tenant', LPAD(k.k * 1000 + seq.n + 1, 8, '0')
+		FROM seq, (SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2) k`)
+	testutils.RunSQL(t, `INSERT INTO composite_dispatched_dst
+		SELECT * FROM composite_dispatched_src WHERE entity_id <= '00002600'`)
+
+	db, err := sql.Open("mysql", testutils.DSN())
+	require.NoError(t, err)
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Logf("failed to close db: %v", err)
+		}
+	}()
+	srcTable := NewTableInfo(db, "test", "composite_dispatched_src")
+	require.NoError(t, srcTable.SetInfo(t.Context()))
+	dstTable := NewTableInfo(db, "test", "composite_dispatched_dst")
+	require.NoError(t, dstTable.SetInfo(t.Context()))
+	key := func(entity string) []any { return []any{"tenant", entity} }
+
+	// A fresh copy: nothing is dispatched before the first chunk.
+	fresh, err := NewChunker(srcTable, ChunkerConfig{NewTable: dstTable})
+	require.NoError(t, err)
+	require.NoError(t, fresh.Open())
+	comp := fresh.(*chunkerComposite)
+	require.False(t, comp.KeyAboveDispatchedChunks(key("00002500")))
+	_, err = fresh.Next() // rows 00000001 .. 00001000
+	require.NoError(t, err)
+	require.True(t, comp.KeyAboveDispatchedChunks(key("00002500")))
+	require.False(t, comp.KeyAboveDispatchedChunks(key("00000500")))
+	require.NoError(t, fresh.Close())
+
+	// A resume: the guard covers every key, KeyAboveDispatchedChunks does not.
+	resumed, err := NewChunker(srcTable, ChunkerConfig{NewTable: dstTable})
+	require.NoError(t, err)
+	comp = resumed.(*chunkerComposite)
+	watermark := `{"ChunkJSON":"{\"Key\":[\"tenant_id\",\"entity_id\"],\"ChunkSize\":1000,\"LowerBound\":{\"Value\":[\"tenant\",\"00001001\"],\"Inclusive\":true},\"UpperBound\":{\"Value\":[\"tenant\",\"00002001\"],\"Inclusive\":false}}","RowsCopied":1000}`
+	require.NoError(t, comp.OpenAtWatermark(watermark))
+	require.False(t, comp.checkpointHighPtr.IsNil())
+	require.False(t, comp.KeyTupleAboveHighWatermark(key("00002500")), "the guard: the row may be in the new table")
+	require.True(t, comp.KeyAboveDispatchedChunks(key("00002500")))
+	require.False(t, comp.KeyAboveDispatchedChunks(key("00001001")), "equal to the chunk pointer: cannot tell")
+	require.False(t, comp.KeyAboveDispatchedChunks(key("00000500")))
+
+	// Once the final chunk is dispatched nothing is above.
+	for {
+		chunk, err := resumed.Next()
+		if errors.Is(err, ErrTableIsRead) {
+			break
+		}
+		require.NoError(t, err)
+		resumed.Feedback(chunk, time.Millisecond, 1000)
+	}
+	require.False(t, comp.KeyAboveDispatchedChunks(key("00002999")))
+	require.NoError(t, resumed.Close())
 }
