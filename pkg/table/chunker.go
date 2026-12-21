@@ -74,6 +74,17 @@ type KeyTupleWatermarks interface {
 	KeyTupleBelowLowWatermark(key []any) bool
 }
 
+// DispatchedChunks tells whether a row key, in the table's KeyColumns order,
+// sorts above every chunk the chunker has dispatched. No copy write for that
+// row can then be in flight, and the copier reads it only later, so a change
+// to it can be applied to the new table at once. Unlike KeyAboveHighWatermark
+// it ignores the resume guard: the row may already be in the new table, so a
+// change to it must not be discarded on this answer. FALSE before the first
+// chunk, once the final chunk is dispatched, and whenever it cannot tell.
+type DispatchedChunks interface {
+	KeyAboveDispatchedChunks(key []any) bool
+}
+
 // ChunkerConfig holds optional configuration for creating a Chunker.
 // Only the source table (passed as the first argument to NewChunker) is required;
 // all other fields have sensible defaults.
