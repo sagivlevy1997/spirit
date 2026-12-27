@@ -20,7 +20,7 @@ type TestTable struct {
 }
 
 // NewTestTable creates a test table and registers cleanup to drop it
-// and all Spirit artifacts (_new, _old, _chkpnt) when the test finishes.
+// and all Spirit artifacts (_new, _old, _del, _chkpnt) when the test finishes.
 //
 // Example:
 //
@@ -72,6 +72,7 @@ func (tt *TestTable) dropArtifacts(ctx context.Context) {
 		tt.Name,
 		fmt.Sprintf("_%s_new", tt.Name),
 		fmt.Sprintf("_%s_old", tt.Name),
+		fmt.Sprintf("_%s_del", tt.Name),
 		fmt.Sprintf("_%s_chkpnt", tt.Name),
 	}
 	for _, tbl := range tables {

@@ -1,13 +1,10 @@
 package utils
 
 const (
-	// NameFormatTimestamp is the time.Format layout used in the timestamped
-	// _<table>_old_<timestamp> name when SkipDropAfterCutover is set.
-	NameFormatTimestamp = "20060102_150405"
-
 	suffixCheckpoint = "_chkpnt"
 	suffixNew        = "_new"
 	suffixOld        = "_old"
+	suffixKept       = "_del"
 )
 
 // AuxTableName builds a deterministic auxiliary table name for the given
@@ -48,10 +45,11 @@ func OldTableName(tableName string) string {
 	return AuxTableName(tableName, suffixOld)
 }
 
-// OldTableNameWithTimestamp returns the auxiliary _old_<timestamp> table name
-// for the given original table and timestamp string. Used when
-// SkipDropAfterCutover is set so the renamed-away table is preserved with a
-// unique name across multiple migrations.
-func OldTableNameWithTimestamp(tableName, timestamp string) string {
-	return AuxTableName(tableName, suffixOld+"_"+timestamp)
+// KeptTableName returns the _del table name the original table is renamed to
+// when SkipDropAfterCutover is set. It is the name gh-ost leaves behind. The
+// name is the same for every migration of a table, and the table it names holds
+// the only copy of the pre-migration data, so spirit never drops it: a
+// migration refuses to run while one exists (see check.keptTableCheck).
+func KeptTableName(tableName string) string {
+	return AuxTableName(tableName, suffixKept)
 }

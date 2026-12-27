@@ -33,7 +33,7 @@ func TestCheckTableName(t *testing.T) {
 	require.ErrorContains(t, testTableName(longName, true), "table name must be 64 characters or fewer")
 
 	// A table name at the maximum length should pass regardless of
-	// SkipDropAfterCutover. Auxiliary names (_new, _chkpnt, _old, _old_<ts>)
+	// SkipDropAfterCutover. Auxiliary names (_new, _chkpnt, _old, _del)
 	// are produced via deterministic truncation in utils.AuxTableName.
 	exactFitName := strings.Repeat("x", utils.MaxTableNameLength)
 	require.NoError(t, testTableName(exactFitName, false))
