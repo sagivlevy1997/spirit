@@ -770,7 +770,7 @@ func TestSkipDropAfterCutoverLongTableName(t *testing.T) {
 		WithSkipDropAfterCutover())
 	require.NoError(t, m.Run(t.Context()))
 
-	// Verify the old table exists (with truncated name + timestamp)
+	// Verify the old table exists (with truncated name)
 	oldName := m.changes[0].oldTableName()
 	require.LessOrEqual(t, len(oldName), 64, "old table name should fit within 64 chars")
 
@@ -779,7 +779,7 @@ func TestSkipDropAfterCutoverLongTableName(t *testing.T) {
 		`SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
 		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='%s'`, oldName)).Scan(&tableCount))
 	require.Equal(t, 1, tableCount, "old table should exist after SkipDropAfterCutover")
-	// Clean up the timestamped _old table that SkipDropAfterCutover leaves behind.
+	// Clean up the _del table that SkipDropAfterCutover leaves behind.
 	testutils.RunSQL(t, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", oldName))
 	require.NoError(t, m.Close())
 }
@@ -822,9 +822,73 @@ func TestSkipDropAfterCutover(t *testing.T) {
 		`SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES 
 		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='%s'`, m.changes[0].oldTableName())).Scan(&tableCount))
 	require.Equal(t, 1, tableCount)
-	// Clean up the timestamped _old table that SkipDropAfterCutover leaves behind.
+	// Clean up the _del table that SkipDropAfterCutover leaves behind.
 	testutils.RunSQL(t, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", m.changes[0].oldTableName()))
 	require.NoError(t, m.Close())
+}
+
+// TestSkipDropAfterCutoverKeepsEarlierOriginal pins that a _del table left by an
+// earlier migration is never dropped: a second copy migration refuses to run and
+// leaves both the table and the earlier original as they were. A change MySQL
+// applies directly renames nothing, so it still goes through.
+func TestSkipDropAfterCutoverKeepsEarlierOriginal(t *testing.T) {
+	t.Parallel()
+	tt := testutils.NewTestTable(t, "keepdel", `CREATE TABLE keepdel (
+		pk int UNSIGNED NOT NULL,
+		PRIMARY KEY(pk)
+	)`)
+	testutils.RunSQL(t, "INSERT INTO keepdel VALUES (1), (2)")
+
+	m := NewTestRunner(t, "keepdel", "ENGINE=InnoDB", WithSkipDropAfterCutover())
+	require.NoError(t, m.Run(t.Context()))
+	require.NoError(t, m.Close())
+	testutils.RunSQL(t, "INSERT INTO keepdel VALUES (3)")
+
+	count := func(name string) (n int) {
+		require.NoError(t, tt.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+name).Scan(&n))
+		return n
+	}
+	require.Equal(t, 2, count("_keepdel_del"))
+
+	m = NewTestRunner(t, "keepdel", "ENGINE=InnoDB", WithSkipDropAfterCutover())
+	require.ErrorContains(t, m.Run(t.Context()), "'_keepdel_del' already exists")
+	require.NoError(t, m.Close())
+	require.Equal(t, 2, count("_keepdel_del"), "the earlier original must be untouched")
+	require.Equal(t, 3, count("keepdel"))
+
+	m = NewTestRunner(t, "keepdel", "ADD COLUMN c INT", WithSkipDropAfterCutover())
+	require.NoError(t, m.Run(t.Context()), "an INSTANT change renames nothing and is not blocked")
+	require.True(t, m.usedInstantDDL)
+	require.NoError(t, m.Close())
+	require.Equal(t, 2, count("_keepdel_del"))
+}
+
+// TestSkipDropAfterCutoverDelAppearsMidRun covers a _del table created while the
+// copy runs: the cutover must stop, not drop it.
+func TestSkipDropAfterCutoverDelAppearsMidRun(t *testing.T) {
+	t.Parallel()
+	dbName, db := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE latedel (pk int UNSIGNED NOT NULL PRIMARY KEY)")
+	testutils.RunSQLInDatabase(t, dbName, "INSERT INTO latedel VALUES (1)")
+
+	m := NewTestRunner(t, "latedel", "ENGINE=InnoDB",
+		WithDBName(dbName),
+		WithSkipDropAfterCutover(),
+		WithDeferCutOver(),
+		WithRespectSentinel())
+	done := make(chan error, 1)
+	go func() { done <- m.Run(t.Context()) }()
+	waitForStatus(t, m, status.WaitingOnSentinelTable)
+
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE _latedel_del (pk int NOT NULL PRIMARY KEY)")
+	testutils.RunSQLInDatabase(t, dbName, "INSERT INTO _latedel_del VALUES (7), (8)")
+	testutils.RunSQLInDatabase(t, dbName, "DROP TABLE "+sentinel.TableName)
+
+	require.ErrorContains(t, <-done, "'_latedel_del' already exists")
+	require.NoError(t, m.Close())
+	var n int
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+dbName+"._latedel_del").Scan(&n))
+	require.Equal(t, 2, n, "the table that appeared must be untouched")
 }
 
 // TestDropAfterCutover tests that the old table is dropped when SkipDropAfterCutover is false.

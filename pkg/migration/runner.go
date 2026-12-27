@@ -435,10 +435,15 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	// Drop the _old table if it exists. This ensures
-	// that the rename will succeed (although there is a brief race)
-	for _, change := range r.changes {
-		if err := change.dropOldTable(ctx); err != nil {
-			return err
+	// that the rename will succeed (although there is a brief race).
+	// With SkipDropAfterCutover the name is _del, and a table already there is
+	// an original an earlier migration kept: never drop it. The ScopeCutover
+	// checks above have just refused to continue if one exists.
+	if !r.migration.SkipDropAfterCutover {
+		for _, change := range r.changes {
+			if err := change.dropOldTable(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	if err := cutover.Run(ctx); err != nil {
@@ -460,7 +465,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 		}
 	} else {
-		r.logger.Info("skipped dropping old table")
+		for _, change := range r.changes {
+			r.logger.Info("skipped dropping old table", "table", change.oldTableName())
+		}
 	}
 	_, copiedChunks, _ := r.copyChunker.Progress()
 	r.logger.Info("apply complete",

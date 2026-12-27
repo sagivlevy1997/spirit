@@ -210,11 +210,11 @@ func (c *CutOver) confirmRenameCompleted(ctx context.Context) bool {
 // The signature checked is, for every table in the cutover:
 //   - `<table>` exists, and
 //   - `_<table>_new` is gone, and
-//   - `_<table>_old` exists.
+//   - `_<table>_old` (`_<table>_del` with SkipDropAfterCutover) exists.
 //
 // This combination is unambiguous evidence that the rename committed:
-// `_<table>_old` is dropped immediately before the cutover starts (see
-// (*Runner).run) and the cutover's atomic RENAME TABLE is the only statement
+// `_<table>_old` is dropped immediately before the cutover starts, and
+// `_<table>_del` is checked to be absent there (see (*Runner).run), and the cutover's atomic RENAME TABLE is the only statement
 // spirit issues that re-creates it, while that same statement is the only
 // thing that removes `_<table>_new`. We deliberately do not compare
 // `<table>`'s schema against the expected post-ALTER schema: for

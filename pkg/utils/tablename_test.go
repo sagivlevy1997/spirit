@@ -30,7 +30,7 @@ func TestAuxTableName(t *testing.T) {
 
 	// 64-char input with each suffix still fits within 64.
 	name64 := strings.Repeat("b", MaxTableNameLength)
-	for _, suffix := range []string{"_chkpnt", "_new", "_old", "_old_20260101_000000"} {
+	for _, suffix := range []string{"_chkpnt", "_new", "_old", "_del"} {
 		out := AuxTableName(name64, suffix)
 		require.LessOrEqual(t, len(out), MaxTableNameLength,
 			"AuxTableName(%d-char name, %q) = %q (len=%d) exceeds MySQL limit",
@@ -50,5 +50,5 @@ func TestAuxTableNameTypedHelpers(t *testing.T) {
 	require.Equal(t, "_t_chkpnt", CheckpointTableName("t"))
 	require.Equal(t, "_t_new", NewTableName("t"))
 	require.Equal(t, "_t_old", OldTableName("t"))
-	require.Equal(t, "_t_old_20260101_000000", OldTableNameWithTimestamp("t", "20260101_000000"))
+	require.Equal(t, "_t_del", KeptTableName("t"))
 }

@@ -316,7 +316,9 @@ On managed engines such as AWS Aurora, many of these parameters are static (`pen
 - Type: Boolean
 - Default value: `false`
 
-When set to `true`, Spirit will keep the old table (renamed to `_<table>_old`) after completing the cutover instead of dropping it. This can be useful if you want to manually verify the migration before removing the old data.
+When set to `true`, Spirit will keep the old table (renamed to `_<table>_del`) after completing the cutover instead of dropping it. This can be useful if you want to manually verify the migration before removing the old data.
+
+Spirit never drops an existing `_<table>_del`, because it may be the original kept by an earlier migration. If one exists, the migration refuses to start, and it checks again right before the cutover. Drop or rename that table first. A change MySQL can apply directly (`INSTANT`) renames nothing, so it is not blocked.
 
 ### skip-force-kill
 

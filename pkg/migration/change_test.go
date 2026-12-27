@@ -338,11 +338,12 @@ func TestOldTableNameTruncation(t *testing.T) {
 			require.NotEmpty(t, result, "oldTableName() should not be empty")
 
 			if tt.skipDropAfterCutover {
-				// Should contain the timestamp
-				require.Contains(t, result, "20250615_103045")
-				// Should have the expected format prefix and suffix
+				// _<name>_del, possibly with the table name portion truncated to fit.
 				require.True(t, strings.HasPrefix(result, "_"))
-				require.Contains(t, result, "_old_")
+				require.True(t, strings.HasSuffix(result, "_del"))
+				if 1+len(tt.tableName)+len("_del") <= utils.MaxTableNameLength {
+					require.Equal(t, "_"+tt.tableName+"_del", result)
+				}
 			} else {
 				// _<name>_old, possibly with the table name portion truncated to fit.
 				require.True(t, strings.HasPrefix(result, "_"))
@@ -358,21 +359,21 @@ func TestOldTableNameTruncation(t *testing.T) {
 
 func TestOldTableNameTruncationCollision(t *testing.T) {
 	t.Parallel()
-	// Two long table names that share a 50-char common prefix produce the
-	// same _old_<timestamp> name once the suffix is truncated away. This is
+	// Two long table names that share a 59-char common prefix produce the
+	// same _del name once the suffix is truncated away. This is
 	// the documented trade-off of deterministic truncation. Resume safety
 	// for the checkpoint table is provided by the original_table_name column
-	// (see TestResumeRejectsCheckpointFromDifferentTable); the old table is named
-	// only for human archaeology when SkipDropAfterCutover is set.
+	// (see TestResumeRejectsCheckpointFromDifferentTable); the second
+	// table's migration refuses to run while the first one's _del exists.
 	startTime := time.Date(2025, 6, 15, 10, 30, 45, 0, time.UTC)
-	prefix := strings.Repeat("x", 50)
+	prefix := strings.Repeat("x", utils.MaxTableNameLength-len("_")-len("_del"))
 
 	c1 := &tableChange{
-		table:  &table.TableInfo{TableName: prefix + "_aaaaaaaaaaa"},
+		table:  &table.TableInfo{TableName: prefix + "_aaa"},
 		runner: &Runner{migration: &Migration{SkipDropAfterCutover: true}, startTime: startTime},
 	}
 	c2 := &tableChange{
-		table:  &table.TableInfo{TableName: prefix + "_bbbbbbbbbbb"},
+		table:  &table.TableInfo{TableName: prefix + "_bbb"},
 		runner: &Runner{migration: &Migration{SkipDropAfterCutover: true}, startTime: startTime},
 	}
 
